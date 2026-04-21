@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""
+ransomware_antivirus_ui.py
+
+Single-file PyQt5 app: Ransomware detection demo UI for Mac/Linux/Windows.
+Features:
+ - Attractive dark UI with custom stylesheet
+ - Folder selection, start/stop scan
+ - Live progress, scanned/remaining counters, bytes processed, elapsed time
+ - Table of detected files (path, feature summary, predicted label)
+ - Quarantine / Delete actions
+ - Threaded scanning (QThread) to keep UI responsive
+ - Uses RandomForestClassifier model saved as 'ransomware_model.pkl' (auto-trains demo model if missing)
+
+IMPORTANT: This is a demo and not production AV software. Use caution with Delete actions.
+"""
+
+import os
+import sys
+import math
+import time
+import shutil
+import joblib
+import traceback
+from pathlib import Path
+from collections import Counter
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5.QtCore import Qt, pyqtSignal, QThread, QRectF, QRect
+from PyQt5.QtGui import QPainter, QBrush, QPen, QColor, QFont
+from PyQt5.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QLabel, \
+    QTableWidget, QHeaderView, QSplitter, QPlainTextEdit, QMessageBox, QApplication, QFileDialog
+
+# ML imports
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+
+MODEL_FILE = "ransomware_model.pkl"
+QUARANTINE_DIR = os.path.expanduser("~/RansomwareQuarantine")
+
+
+# -------------------------
+# Utility: feature extraction
+# -------------------------
+def file_entropy(path):
+    """Calculate Shannon entropy for a file efficiently."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(4096 * 16)  # sample first chunk (limit memory)
+            if not data:
+                return 0.0
+            counts = Counter(data)
+            length = len(data)
+            entropy = -sum((cnt / length) * math.log2(cnt / length) for cnt in counts.values())
+            return float(entropy)
+    except Exception:
+        return 0.0
+
+
+def extract_features(path):
+    """Return a simple numeric feature vector for the given file path."""
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        size = 0
+    ext = Path(path).suffix.lower()
+    ext_suspicious = 1 if ext in {".exe", ".dll", ".js", ".vbs", ".scr", ".bat", ".sh", ".ps1"} else 0
+    entropy = file_entropy(path)
+    # normalized size (log scale) to keep values reasonable for model
+    size_log = math.log1p(size)
+    return [size_log, entropy, ext_suspicious]
+
+
+# -------------------------
+# Model: load or train demo
+# -------------------------
+def build_demo_model():
+    """Creates a tiny RandomForest demo model. Replace with real training pipeline later."""
+    X = [
+        # size_log, entropy, ext_suspicious
+        [math.log1p(1000), 2.0, 0],  # safe
+        [math.log1p(5000), 3.2, 0],  # safe
+        [math.log1p(20_000), 7.8, 1],  # malicious (encrypted-looking)
+        [math.log1p(10_000), 7.2, 1],  # malicious
+        [math.log1p(200), 1.5, 0],  # safe small
+        [math.log1p(1000000), 8.0, 1],  # big & encrypted
+    ]
+    y = [0, 0, 1, 1, 0, 1]
+    model = RandomForestClassifier(n_estimators=80, random_state=42)
+    model.fit(np.array(X), np.array(y))
+    joblib.dump(model, MODEL_FILE)
+    return model
+
+
+def get_model():
+    if os.path.exists(MODEL_FILE):
+        try:
+            return joblib.load(MODEL_FILE)
+        except Exception:
+            # fallback: build demo
+            return build_demo_model()
+    else:
+        return build_demo_model()
+
+
+# -------------------------
+# Scanner thread
+# -------------------------
+class ScannerThread(QThread):
+    progress_update = pyqtSignal(int, int, int, float)  # scanned, total, bytes_processed, elapsed
+    detected_item = pyqtSignal(dict)  # {path, label, confidence, features, reason}
+    finished_scan = pyqtSignal()
+    log_signal = pyqtSignal(str)
+    status_signal = pyqtSignal(str)
+
+    def __init__(self, folder, model, parent=None):
+        super().__init__(parent)
+        self.folder = folder
+        self.model = model
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
+
+    def run(self):
+        try:
+            t0 = time.time()
+            # Count files first to show remaining estimation
+            total_files = 0
+            for root, dirs, files in os.walk(self.folder):
+                total_files += len(files)
+                if not self._is_running:
+                    self.status_signal.emit("Scan cancelled.")
+                    self.finished_scan.emit()
+                    return
+
+            self.log_signal.emit(f"Found {total_files} files. Starting scan...")
+            scanned = 0
+            bytes_processed = 0
+
+            # If no files, finish
+            if total_files == 0:
+                self.status_signal.emit("No files to scan.")
+                self.finished_scan.emit()
+                return
+
+            for root, dirs, files in os.walk(self.folder):
+                for fname in files:
+                    if not self._is_running:
+                        self.status_signal.emit("Scan cancelled.")
+                        self.finished_scan.emit()
+                        return
+
+                    fpath = os.path.join(root, fname)
+                    scanned += 1
+                    try:
+                        size = os.path.getsize(fpath)
+                        bytes_processed += size
+                    except Exception:
+                        size = 0
+
+                    # Extract features and predict
+                    features = extract_features(fpath)
+                    try:
+                        probs = self.model.predict_proba([features])[0]
+                        # assume class 1 is malicious
+                        conf_malicious = float(probs[1]) if len(probs) > 1 else 0.0
+                        pred = int(self.model.predict([features])[0])
+                    except Exception:
+                        # if model doesn't support predict_proba fallback
+                        pred = int(self.model.predict([features])[0])
+                        conf_malicious = 1.0 if pred == 1 else 0.0
+
+                    # Decide reason heuristics for UI (entropy or extension)
+                    reason = ""
+                    if features[1] > 7.0:
+                        reason = f"High entropy ({features[1]:.2f})"
+                    if features[2] == 1:
+                        reason = (reason + "; Suspicious extension").lstrip("; ")
+
+                    if pred == 1 or conf_malicious > 0.5:
+                        item = {
+                            "path": fpath,
+                            "label": "Malicious",
+                            "confidence": round(conf_malicious, 3),
+                            "features": features,
+                            "reason": reason or "Model flagged"
+                        }
+                        self.detected_item.emit(item)
+                        self.log_signal.emit(f"[DETECTED] {fpath}  ({item['reason']})")
+                    else:
+                        # Optionally log safe files at low verbosity
+                        pass
+
+                    elapsed = time.time() - t0
+                    self.progress_update.emit(scanned, total_files, bytes_processed, elapsed)
+
+            self.status_signal.emit("Scan completed.")
+            self.finished_scan.emit()
+
+        except Exception as e:
+            self.log_signal.emit("Error in scanner thread: " + str(e))
+            self.log_signal.emit(traceback.format_exc())
+            self.finished_scan.emit()
+
+
+# -------------------------
+# Custom UI Widgets
+# -------------------------
+class CircularProgressBar(QWidget):
+    """A custom widget to display a circular progress bar."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(250, 250)
+        self.value = 0
+        self.text = "0%"
+
+    def setValue(self, value):
+        self.value = value
+        self.text = f"{value}%"
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = self.rect()
+        width = rect.width()
+        height = rect.height()
+        side = min(width, height)
+        # Center the painter
+        painter.translate(width / 2, height / 2)
+
+        # Draw the background circle
+        painter.setPen(QPen(QColor("#D1D9E6"), 20, Qt.SolidLine))  # Light gray background
+        painter.drawEllipse(QtCore.QPoint(0, 0), int(side / 2 - 10), int(side / 2 - 10))
+
+        # Draw the progress arc
+        painter.setPen(QPen(QColor("#4DD0E1"), 20, Qt.SolidLine))  # Cyan arc
+        start_angle = 90 * 16  # Start at the top (12 o'clock)
+        span_angle = -int(self.value * 360 / 100 * 16)  # Clockwise
+
+        # Corrected: Use integer-based QRect for drawArc
+        arc_rect = QRect(int(-side / 2 + 10), int(-side / 2 + 10), int(side - 20), int(side - 20))
+        painter.drawArc(arc_rect, start_angle, span_angle)
+
+        # Draw the progress text
+        font = QFont("Segoe UI", 30, QFont.Bold)
+        painter.setFont(font)
+        painter.setPen(QPen(QColor("#34495E")))  # Dark text
+        text_rect = QRectF(-side / 2, -side / 2, side, side)
+        painter.drawText(text_rect, Qt.AlignCenter, self.text)
+
+
+class StatBox(QWidget):
+    """A custom widget for a single scan statistic."""
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.title_label = QLabel(title)
+        self.value_label = QLabel("0")
+        self.value_label.setObjectName("statValue")
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.value_label)
+
+
+# -------------------------
+# Main UI
+# -------------------------
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Sentinel Shield — Ransomware Detection (Demo)")
+        self.setWindowIcon(QtGui.QIcon())
+        self.resize(1200, 800)
+
+        # Load model
+        self.model = get_model()
+
+        # UI: central widget
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(20, 20, 20, 20)
+
+        # Main horizontal container for progress/stats
+        top_container = QWidget()
+        top_layout = QHBoxLayout(top_container)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(top_container)
+
+        # Left side: Progress bar and controls
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setAlignment(Qt.AlignCenter)
+        self.progress_bar = CircularProgressBar()
+        left_layout.addWidget(self.progress_bar, 1)
+
+        # Scan folder controls
+        scan_controls_layout = QHBoxLayout()
+        self.path_edit = QLineEdit()
+        self.path_edit.setPlaceholderText("C:\\Users\\User\\Documents\\testfile.exe")
+        scan_controls_layout.addWidget(self.path_edit)
+
+        btn_browse = QPushButton("Browse")
+        btn_browse.clicked.connect(self.browse_folder)
+        scan_controls_layout.addWidget(btn_browse)
+        left_layout.addLayout(scan_controls_layout)
+
+        # Start/Stop buttons
+        action_buttons_layout = QHBoxLayout()
+        self.btn_scan = QPushButton("Start Scan")
+        self.btn_scan.clicked.connect(self.toggle_scan)
+        self.btn_scan.setObjectName("startButton")
+
+        self.btn_stop = QPushButton("Stop Scan")
+        self.btn_stop.clicked.connect(self.stop_scan)
+        self.btn_stop.setObjectName("stopButton")
+
+        action_buttons_layout.addWidget(self.btn_scan)
+        action_buttons_layout.addWidget(self.btn_stop)
+        left_layout.addLayout(action_buttons_layout)
+        top_layout.addWidget(left_panel, 1)
+
+        # Right side: Scan statistics
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+
+        # Heading for scan stats
+        stats_heading = QLabel("Scan statistics")
+        stats_heading.setObjectName("statsHeading")
+        right_layout.addWidget(stats_heading)
+
+        # Grid layout for stat boxes
+        stats_grid = QtWidgets.QGridLayout()
+        right_layout.addLayout(stats_grid)
+
+        self.scanned_box = StatBox("Scanned items:")
+        self.total_box = StatBox("Total items:")
+        self.detected_box = StatBox("Detected:")
+        self.bytes_box = StatBox("Scanned bytes:")
+        self.elapsed_box = StatBox("Time consumed:")
+
+        stats_grid.addWidget(self.scanned_box, 0, 0)
+        stats_grid.addWidget(self.total_box, 0, 1)
+        stats_grid.addWidget(self.detected_box, 1, 0)
+        stats_grid.addWidget(self.bytes_box, 1, 1)
+        stats_grid.addWidget(self.elapsed_box, 2, 0)
+
+        # Action buttons for detected files
+        detected_action_layout = QHBoxLayout()
+        self.btn_quarantine = QPushButton("Quarantine")
+        self.btn_quarantine.clicked.connect(self.quarantine_selected)
+        self.btn_quarantine.setObjectName("quarantineButton")
+
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.clicked.connect(self.delete_selected)
+        self.btn_delete.setObjectName("deleteButton")
+
+        self.btn_open = QPushButton("Open")
+        self.btn_open.clicked.connect(self.open_selected_folder)
+        self.btn_open.setObjectName("openButton")
+
+        detected_action_layout.addWidget(self.btn_quarantine)
+        detected_action_layout.addWidget(self.btn_delete)
+        detected_action_layout.addWidget(self.btn_open)
+        detected_action_layout.addStretch()  # Push buttons to the left
+        right_layout.addLayout(detected_action_layout)
+        right_layout.addStretch()  # Push stats to the top
+        top_layout.addWidget(right_panel, 1)
+
+        # Bottom section: Detected files table
+        bottom_panel = QWidget()
+        bottom_layout = QVBoxLayout(bottom_panel)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+
+        table_heading = QLabel("Harmful detected files")
+        table_heading.setObjectName("tableHeading")
+        bottom_layout.addWidget(table_heading)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["File Path", "Status", "Confidence", "Reason"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        bottom_layout.addWidget(self.table)
+        main_layout.addWidget(bottom_panel, 2)
+
+        # Internal state
+        self.scanner_thread = None
+        self.detected_count = 0
+        self.detected_items = []  # store dict entries
+
+        # Apply stylesheet for attractive look
+        self.apply_stylesheet()
+        self.update_button_opacity(is_running=False)
+
+        # Ensure quarantine dir exists
+        os.makedirs(QUARANTINE_DIR, exist_ok=True)
+
+    # -------------------------
+    # UI helpers
+    # -------------------------
+    def apply_stylesheet(self):
+        light_css = """
+        QWidget {
+            background-color: #E0E5EC;
+            color: #34495E;
+            font-family: "Segoe UI", Roboto, Arial;
+        }
+
+        /* General Buttons */
+        QPushButton {
+            border-radius: 8px;
+            padding: 10px 15px;
+            font-weight: 600;
+        }
+        QPushButton:hover {
+            opacity: 0.8;
+        }
+        QPushButton:disabled {
+            background-color: #D1D9E6;
+            color: #A0A9B5;
+        }
+
+        /* Specific Button Styles */
+        #startButton {
+            background-color: #4CAF50; /* Green */
+            color: white;
+        }
+        #stopButton {
+            background-color: #F44336; /* Red */
+            color: white;
+        }
+        #quarantineButton {
+            background-color: #FF9800; /* Amber/Orange */
+            color: white;
+        }
+        #deleteButton {
+            background-color: #F44336;
+            color: white;
+        }
+        #openButton {
+            background-color: #2196F3;
+            color: white;
+        }
+
+        /* Input fields and table */
+        QLineEdit {
+            background-color: #F0F4F8;
+            border: 1px solid #C8D0DA;
+            border-radius: 8px;
+            padding: 8px 10px;
+        }
+
+        QTableWidget {
+            background-color: #F0F4F8;
+            border: 1px solid #C8D0DA;
+            border-radius: 12px;
+            gridline-color: #C8D0DA;
+            padding: 10px;
+        }
+        QHeaderView::section {
+            background-color: #F0F4F8;
+            padding: 10px;
+            border: none;
+            font-weight: bold;
+        }
+        QTableWidget::item {
+            padding: 8px;
+        }
+
+        /* Labels and headings */
+        QLabel {
+            font-weight: normal;
+        }
+        #statsHeading, #tableHeading {
+            font-weight: bold;
+            font-size: 20px;
+            margin-bottom: 10px;
+            color: #34495E;
+        }
+        #statValue {
+            font-size: 24px;
+            font-weight: bold;
+            color: #2196F3;
+        }
+
+        /* Stat boxes */
+        StatBox {
+            background-color: #F0F4F8;
+            border: 1px solid #C8D0DA;
+            border-radius: 12px;
+            padding: 15px;
+            margin: 5px;
+        }
+        """
+        self.setStyleSheet(light_css)
+
+    def update_button_opacity(self, is_running):
+        if is_running:
+            self.btn_scan.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self.btn_scan, opacity=0.5))
+            self.btn_stop.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self.btn_stop, opacity=1.0))
+        else:
+            self.btn_scan.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self.btn_scan, opacity=1.0))
+            self.btn_stop.setGraphicsEffect(QtWidgets.QGraphicsOpacityEffect(self.btn_stop, opacity=0.5))
+            self.btn_scan.setText("Start Scan")
+            self.btn_stop.setText("Stop Scan")
+
+    def browse_folder(self):
+        """Allows user to select a folder using a native dialog."""
+        options = QFileDialog.Options()
+        # Using a directory dialog is more appropriate for a folder scanner
+        folder_path = QFileDialog.getExistingDirectory(self, "Select Folder to Scan", options=options)
+        if folder_path:
+            self.path_edit.setText(folder_path)
+
+    def toggle_scan(self):
+        folder = self.path_edit.text().strip()
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.warning(self, "Invalid folder", "Please select a valid folder to scan.")
+            return
+
+        if self.scanner_thread and self.scanner_thread.isRunning():
+            self.stop_scan()
+            return
+
+        self.start_scan(folder)
+
+    def start_scan(self, folder):
+        self.table.setRowCount(0)
+        self.detected_items = []
+        self.detected_count = 0
+        self.scanned_box.value_label.setText("0")
+        self.total_box.value_label.setText("0")
+        self.detected_box.value_label.setText("0")
+        self.bytes_box.value_label.setText("0 B")
+        self.elapsed_box.value_label.setText("0s")
+        self.progress_bar.setValue(0)
+
+        self.btn_scan.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.update_button_opacity(is_running=True)
+
+        self.scanner_thread = ScannerThread(folder, self.model)
+        self.scanner_thread.progress_update.connect(self.on_progress)
+        self.scanner_thread.detected_item.connect(self.on_detected_item)
+        self.scanner_thread.finished_scan.connect(self.on_scan_finished)
+        self.scanner_thread.start()
+
+    def stop_scan(self):
+        if self.scanner_thread and self.scanner_thread.isRunning():
+            self.scanner_thread.stop()
+            self.update_button_opacity(is_running=False)
+
+    def on_progress(self, scanned, total, bytes_processed, elapsed):
+        self.scanned_box.value_label.setText(str(scanned))
+        self.total_box.value_label.setText(str(total))
+        self.bytes_box.value_label.setText(self._format_bytes(bytes_processed))
+        self.elapsed_box.value_label.setText(self._format_elapsed(elapsed))
+
+        pct = int((scanned / total) * 100) if total > 0 else 0
+        self.progress_bar.setValue(pct)
+
+    def on_detected_item(self, item):
+        self.detected_items.append(item)
+        self.detected_count += 1
+        self.detected_box.value_label.setText(str(self.detected_count))
+
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(item["path"]))
+        self.table.setItem(row, 1, QtWidgets.QTableWidgetItem(item["label"]))
+        self.table.setItem(row, 2, QtWidgets.QTableWidgetItem(str(item.get("confidence", ""))))
+        self.table.setItem(row, 3, QtWidgets.QTableWidgetItem(item.get("reason", "")))
+
+    def on_scan_finished(self):
+        self.btn_scan.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.update_button_opacity(is_running=False)
+
+    def quarantine_selected(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "No selection", "Select one or more detected rows to quarantine.")
+            return
+        confirm = QMessageBox.question(
+            self, "Quarantine files",
+            f"Move {len(rows)} file(s) to quarantine folder?\nQuarantine folder: {QUARANTINE_DIR}",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        moved = 0
+        for r in reversed(rows):
+            path_item = self.table.item(r, 0)
+            if not path_item: continue
+            fpath = path_item.text()
+            try:
+                if not os.path.exists(fpath):
+                    continue
+                dest_name = os.path.join(QUARANTINE_DIR, os.path.basename(fpath))
+                base, ext = os.path.splitext(dest_name)
+                i = 1
+                while os.path.exists(dest_name):
+                    dest_name = f"{base}_{i}{ext}"
+                    i += 1
+                shutil.move(fpath, dest_name)
+                self.table.removeRow(r)
+                moved += 1
+            except Exception as e:
+                print(f"Error quarantining {fpath}: {e}")
+        QMessageBox.information(self, "Quarantine complete", f"Quarantined {moved} files.")
+
+    def delete_selected(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "No selection", "Select one or more detected rows to delete.")
+            return
+        confirm = QMessageBox.warning(
+            self, "Delete files",
+            f"Delete {len(rows)} file(s) PERMANENTLY? This action cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        deleted = 0
+        for r in reversed(rows):
+            path_item = self.table.item(r, 0)
+            if not path_item: continue
+            fpath = path_item.text()
+            try:
+                if os.path.exists(fpath):
+                    os.remove(fpath)
+                self.table.removeRow(r)
+                deleted += 1
+            except Exception as e:
+                print(f"Error deleting {fpath}: {e}")
+        QMessageBox.information(self, "Delete complete", f"Deleted {deleted} files.")
+
+    def open_selected_folder(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        if len(rows) != 1:
+            QMessageBox.information(self, "Select single row",
+                                    "Select a single detected row to open containing folder.")
+            return
+        fpath = self.table.item(rows[0], 0).text()
+        folder = os.path.dirname(fpath)
+        if os.path.exists(folder):
+            if sys.platform == "darwin":
+                os.system(f'open "{folder}"')
+            elif sys.platform == "win32":
+                os.startfile(folder)
+            else:
+                os.system(f'xdg-open "{folder}"')
+        else:
+            QMessageBox.warning(self, "Folder not found", "Containing folder does not exist.")
+
+    @staticmethod
+    def _format_bytes(b):
+        try:
+            b = int(b)
+            if b < 1024:
+                return f"{b} B"
+            for unit in ["KB", "MB", "GB", "TB"]:
+                b /= 1024.0
+                if b < 1024:
+                    return f"{b:.2f} {unit}"
+            return f"{b:.2f} PB"
+        except Exception:
+            return "0 B"
+
+    @staticmethod
+    def _format_elapsed(s):
+        s = int(s)
+        m, s = divmod(s, 60)
+        h, m = divmod(m, 60)
+        if h:
+            return f"{h}h {m}m {s}s"
+        if m:
+            return f"{m}m {s}s"
+        return f"{s}s"
+
+
+# -------------------------
+# Entry point
+# -------------------------
+def main():
+    app = QApplication(sys.argv)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
